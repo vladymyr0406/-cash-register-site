@@ -130,21 +130,34 @@ function loginScreen(){
 function render(){
   if(!S)return setupScreen();
   if(!user)return loginScreen();
-  const tabs=user.admin?['sale','history','products','report','settings']:['sale','history'];
+  const tabs=user.admin?['sale','history','products','promos','report','settings']:['sale','history'];
   $('#app').innerHTML=`<header><b>${esc(S.business)} · ${esc(user.name)}</b>${tabs.map(v=>`<button data-v="${v}" class="${v===view?'on':''}">${t(v)}</button>`).join('')}<button id="sync" class="hide"></button><button id="out">${t('logout')}</button></header><main></main>`;
   $$('[data-v]').forEach(b=>b.onclick=()=>{view=b.dataset.v;render()});
   $('#sync').onclick=syncNow;syncLabel();
   $('#out').onclick=()=>{user=null;cart=[];held=null;discount=0;render()};
-  ({sale:saleView,history:historyView,products:productsView,report:reportView,settings:settingsView})[view]();
+  ({sale:saleView,history:historyView,products:productsView,promos:promosView,report:reportView,settings:settingsView})[view]();
 }
 
 // ---------- продажа ----------
+const today=()=>day(Date.now());
+const activePromo=id=>(S.promos||[]).find(p=>p.productId===id&&p.on!==false&&p.from<=today()&&today()<=p.to);
+function promoText(p){return p.type==='bogo'?`${p.buy}+${p.free}`:p.type==='percent'?`−${p.percent}%`:`${p.n} / ${money(p.amount)}`}
+// сумма строки после акции (агороты) и название акции
+function lineNet(l){
+  const full=Math.round(l.price*l.qty),p=activePromo(l.id);
+  if(!p)return{net:full};
+  let net=full;
+  if(p.type==='percent')net=Math.round(full*(100-p.percent)/100);
+  else if(!l.weighed&&p.type==='bogo'){const g=Math.floor(l.qty/(p.buy+p.free));net=Math.round(l.price*(l.qty-g*p.free))}
+  else if(!l.weighed&&p.type==='bundle'){const g=Math.floor(l.qty/p.n);net=g*p.amount+Math.round(l.price*(l.qty-g*p.n))}
+  return net<full?{net,promo:promoText(p)}:{net:full};
+}
 function totals(){
-  let all=0,taxable=0;
-  for(const l of cart){const s=Math.round(l.price*l.qty);all+=s;if(!l.exempt)taxable+=s}
+  let all=0,taxable=0,gross=0;
+  for(const l of cart){const {net}=lineNet(l);gross+=Math.round(l.price*l.qty);all+=net;if(!l.exempt)taxable+=net}
   const k=1-discount/100,total=Math.round(all*k);
   const vat=S.dealer==='patur'?0:Math.round(Math.round(taxable*k)*S.vat/(100+S.vat));
-  return{subtotal:all,total,vat};
+  return{subtotal:gross,promo:gross-all,total,vat};
 }
 function saleView(){
   $('main').innerHTML=`<div class="sale"><div>
@@ -159,7 +172,7 @@ function saleView(){
     if(products.some(p=>p.barcode===q)||!found.length)scanned(q);else if(found.length===1)addToCart(found[0]);else return;
     $('#q').value='';drawProducts();
   };
-  if($('#camBtn'))$('#camBtn').onclick=openCamera;
+  if($('#camBtn'))$('#camBtn').onclick=()=>openCamera();
   drawProducts();drawCart();
 }
 function matching(){
@@ -186,8 +199,8 @@ function addToCart(p){
 }
 function drawCart(){
   const {total,vat}=totals();
-  $('#cart').innerHTML=`<div class="lines">${cart.map((l,i)=>`<div class="line"><div class="n">${esc(l.name)}<small>${money(l.price)} × ${l.qty}</small></div>
-    ${l.weighed?'':`<button data-q="${i}" data-d="-1">−</button><button data-q="${i}" data-d="1">+</button>`}<strong>${money(Math.round(l.price*l.qty))}</strong><button class="danger" data-rm="${i}">✕</button></div>`).join('')||`<p style="color:var(--dim)">${t('emptyCart')}</p>`}</div>
+  $('#cart').innerHTML=`<div class="lines">${cart.map((l,i)=>`<div class="line"><div class="n">${esc(l.name)}<small>${money(l.price)} × ${l.qty}${lineNet(l).promo?` · <b style="color:#0d9488">🏷 ${lineNet(l).promo}</b>`:''}</small></div>
+    ${l.weighed?'':`<button data-q="${i}" data-d="-1">−</button><button data-q="${i}" data-d="1">+</button>`}<strong>${money(lineNet(l).net)}</strong><button class="danger" data-rm="${i}">✕</button></div>`).join('')||`<p style="color:var(--dim)">${t('emptyCart')}</p>`}</div>
     <div class="row">${user.admin?`<label class="grow">${t('discount')}<input id="disc" type="number" min="0" max="100" value="${discount}"></label>`:''}
     <button id="clear">${t('clear')}</button><button id="hold">${held&&!cart.length?t('resume'):t('hold')}</button></div>
     <div class="total"><span>${t('total')}${S.dealer==='patur'?'':` <small>(${t('vat')} ${money(vat)})</small>`}</span><b>${money(total)}</b></div>
@@ -200,7 +213,7 @@ function drawCart(){
   $$('[data-pay]').forEach(b=>b.onclick=()=>payDialog(b.dataset.pay));
 }
 function payDialog(method){
-  const {total,vat,subtotal}=totals(),cash=method==='cash';
+  const {total,vat,subtotal,promo}=totals(),cash=method==='cash';
   salesBlocked().then(b=>{if(b){closeModal();toast(t('blocked'))}});
   const rounded=Math.round(total/10)*10; // наличные округляются до 10 агорот
   modal(`<h2>${t(cash?'payCash':method==='card'?'payCard':'payBit')} · ${money(cash?rounded:total)}</h2>
@@ -226,9 +239,9 @@ function payDialog(method){
     }else pay={[method]:total};
     if(needAlloc()&&!$('#alloc').value.trim())return toast(t('needAlloc'));
     $('#ok').disabled=true; // защита от двойного нажатия
-    const doc={type:'sale',time:Date.now(),cashier:user.name,dealer:S.dealer,vatRate:S.vat,discount,subtotal,total,vat,pay,rounding,change,
+    const doc={type:'sale',time:Date.now(),cashier:user.name,dealer:S.dealer,vatRate:S.vat,discount,subtotal,promo,total,vat,pay,rounding,change,
       approval:$('#appr')?.value.trim()||'',buyer:$('#bname').value.trim(),buyerId:$('#bid').value.trim(),allocation:needAlloc()?$('#alloc').value.trim():'',
-      lines:cart.map(l=>({id:l.id,name:l.name,price:l.price,qty:l.qty,exempt:l.exempt,weighed:l.weighed}))};
+      lines:cart.map(l=>{const n=lineNet(l);return{id:l.id,name:l.name,price:l.price,qty:l.qty,exempt:l.exempt,weighed:l.weighed,net:n.net,promo:n.promo||''}})};
     try{
       await commit(doc,cart.map(l=>[l.id,-l.qty]));
       cart=[];discount=0;render();showReceipt(doc,false);syncNow();
@@ -246,18 +259,28 @@ function scanned(code){
 }
 let audio;
 function beep(){try{audio=audio||new AudioContext();const o=audio.createOscillator(),g=audio.createGain();g.gain.value=.08;o.frequency.value=1200;o.connect(g).connect(audio.destination);o.start();o.stop(audio.currentTime+.08)}catch{}}
-async function openCamera(){
-  modal(`<div id="cam"></div><button data-close>${t('close')}</button>`);
+// Камера: только штрихкоды товаров (EAN/UPC/Code128), встроенный распознаватель телефона, автофокус и вспышка
+async function openCamera(onCode){
+  modal(`<div id="cam"></div><div class="row"><button id="torch" class="hide grow">💡</button><button id="manual" class="grow">123</button><button data-close class="grow">${t('close')}</button></div>`);
   let last='',when=0;
+  const F=Html5QrcodeSupportedFormats;
   try{
-    camera=new Html5Qrcode('cam');
-    await camera.start({facingMode:'environment'},{fps:10},code=>{
+    camera=new Html5Qrcode('cam',{formatsToSupport:[F.EAN_13,F.EAN_8,F.UPC_A,F.UPC_E,F.CODE_128,F.CODE_39,F.ITF],useBarCodeDetectorIfSupported:true,verbose:false});
+    await camera.start({facingMode:'environment'},{fps:15,qrbox:(w,h)=>({width:Math.floor(w*.85),height:Math.floor(Math.min(h*.5,w*.4))}),
+      videoConstraints:{facingMode:'environment',width:{ideal:1920},height:{ideal:1080},advanced:[{focusMode:'continuous'}]}},code=>{
       if(code===last&&Date.now()-when<2500)return; // один товар не добавляется много раз
-      last=code;when=Date.now();
+      last=code;when=Date.now();beep();
+      if(onCode){closeModal().then(()=>onCode(code));return}
       const p=products.find(p=>p.barcode===code);
-      if(p&&!p.weighed){addToCart(p);beep();toast(p.name)}else closeModal().then(()=>scanned(code));
+      if(p&&!p.weighed){addToCart(p);toast(p.name)}else closeModal().then(()=>scanned(code));
     });
-  }catch{camera=null;closeModal();toast(t('camFail'))}
+    try{if(camera.getRunningTrackCameraCapabilities().torchFeature().isSupported()){
+      let on=false;$('#torch').classList.remove('hide');$('#torch').onclick=()=>{on=!on;camera.getRunningTrackCameraCapabilities().torchFeature().apply(on)}}}catch{}
+  }catch{camera=null;closeModal();toast(t('camFail'));return}
+  $('#manual').onclick=()=>{
+    modal(`<form id="mf">${field('mcode',t('barcode'),'','inputmode="numeric" autofocus')}<div class="row"><button class="primary grow">${t('confirm')}</button><button type="button" data-close>${t('cancel')}</button></div></form>`);
+    $('#mf').onsubmit=e=>{e.preventDefault();const c=$('#mcode').value.trim();closeModal().then(()=>{if(!c)return;onCode?onCode(c):scanned(c)})};
+  };
 }
 // аппаратный сканер работает как клавиатура: быстро печатает цифры и жмёт Enter
 let buffer='',lastKey=0;
@@ -280,8 +303,8 @@ function receiptHtml(d,copy){
   ${refund?`<div class="c">${t('forDoc',l)} ${d.ref}</div>`:''}
   ${r(t('date',l),new Date(d.time).toLocaleString('he-IL'))}${r(t('cashier',l),d.cashier)}
   ${d.buyer?`<div>${esc(d.buyer)}</div>`:''}${d.buyerId?r(t('taxId',l),d.buyerId):''}${d.allocation?r(t('allocation',l),d.allocation):''}<hr>
-  ${d.lines.map(x=>`<div>${esc(x.name)}${x.exempt&&!patur?' *':''}</div>${r(`${Math.abs(x.qty)} × ${money(x.price)}`,money(Math.round(x.price*x.qty)))}`).join('')}<hr>
-  ${d.discount?r(`${t('discount',l)} ${d.discount}`,money(d.total-d.subtotal)):''}
+  ${d.lines.map(x=>`<div>${esc(x.name)}${x.exempt&&!patur?' *':''}</div>${r(`${Math.abs(x.qty)} × ${money(x.price)}${x.promo?' 🏷 '+x.promo:''}`,money(x.net??Math.round(x.price*x.qty)))}`).join('')}<hr>
+  ${d.promo?r(t('promo',l),money(-d.promo)):''}${d.discount?r(`${t('discount',l)} ${d.discount}`,money(d.total-(d.subtotal-(d.promo||0)))):''}
   ${patur?'':r(t('beforeVat',l),money(d.total-d.vat))+r(`${t('vat',l)} ${d.vatRate}%`,money(d.vat))}
   ${r(t('total',l),money(d.total),'big')}${d.rounding?r(t('rounding',l),money(d.rounding)):''}
   ${Object.entries(d.pay).map(([m,v])=>r(t(m==='cash'?'payCash':m==='card'?'payCard':'payBit',l),money(v))).join('')}
@@ -312,7 +335,7 @@ function refundDialog(o){
       const max=left(l);if(max<=0)return;
       const q=Math.min(max,Math.max(0,+$('#r'+i).value||0));
       if(q<max)all=false;
-      if(q>0){lines.push({...l,qty:-q,index:i,refunded:undefined});sub+=Math.round(l.price*q);if(!l.exempt)taxable+=Math.round(l.price*q)}
+      if(q>0){const part=Math.round((l.net??Math.round(l.price*l.qty))*q/l.qty);lines.push({...l,qty:-q,index:i,refunded:undefined,net:-part});sub+=part;if(!l.exempt)taxable+=part}
     });
     if(!lines.length)return;
     const k=1-o.discount/100,before=(await read('sales')).filter(d=>d.ref===o.number);
@@ -331,10 +354,14 @@ function refundDialog(o){
 // ---------- товары ----------
 function productDialog(p,after){
   modal(`<h2>${p.id?t('edit'):t('newProduct')}</h2>${field('pn',t('name'),p.name)}${field('pp',t('price'),p.price?(p.price/100).toFixed(2):'','inputmode="decimal"')}
-  ${field('pb',t('barcode'),p.barcode,'inputmode="numeric"')}${field('pc',t('category'),p.category)}${field('ps',t('stock'),p.stock??'','inputmode="decimal"')}
+  <div class="row" style="align-items:flex-end"><div class="grow">${field('pb',t('barcode'),p.barcode,'inputmode="numeric"')}</div><button type="button" id="pscan">📷</button></div>${field('pc',t('category'),p.category)}${field('ps',t('stock'),p.stock??'','inputmode="decimal"')}
   <div class="row"><input type="checkbox" id="pw" style="width:auto" ${p.weighed?'checked':''}> ${t('weighed')}</div>
   <div class="row"><input type="checkbox" id="pe" style="width:auto" ${p.exempt?'checked':''}> ${t('exempt')}</div>
   <div class="row"><button class="primary grow" id="ok">${t('save')}</button>${p.id?`<button class="danger" id="rm">${t('del')}</button>`:''}<button data-close>${t('cancel')}</button></div>`);
+  $('#pscan').onclick=()=>{
+    const draft={...p,name:$('#pn').value.trim(),price:agorot($('#pp').value)||p.price,category:$('#pc').value.trim(),weighed:$('#pw').checked,exempt:$('#pe').checked};
+    openCamera(code=>productDialog({...draft,barcode:code},after));
+  };
   $('#ok').onclick=async()=>{
     const name=$('#pn').value.trim(),price=agorot($('#pp').value),barcode=$('#pb').value.trim(),stock=$('#ps').value.trim();
     if(!name||!(price>=0)||products.some(x=>barcode&&x.barcode===barcode&&x.id!==p.id))return toast(t('fill')+' / '+t('barcode'));
@@ -480,4 +507,37 @@ async function cloudPanel(){
     catch(e){toast(String(e.message||e))}
   };
   $('#cReg').onclick=go('register');$('#cJoin').onclick=go('login');
+}
+
+// ---------- акции ----------
+function promosView(){
+  const list=S.promos||[],name=id=>products.find(p=>p.id===id)?.name||'?';
+  $('main').innerHTML=`<div class="row" style="margin-bottom:10px"><button class="primary" id="np">+ ${t('newPromo')}</button></div>
+  <table><tr><th>${t('products')}</th><th>${t('promo')}</th><th>${t('from')} – ${t('to')}</th><th></th></tr>
+  ${list.map(p=>`<tr><td>${esc(name(p.productId))}</td><td><b>${promoText(p)}</b></td><td>${p.from} → ${p.to}${activePromo(p.productId)===p?' · ✅':''}</td><td><button data-pe="${p.id}">${t('edit')}</button></td></tr>`).join('')||`<tr><td colspan="4" style="color:var(--dim)">${t('noPromos')}</td></tr>`}</table>`;
+  $('#np').onclick=()=>promoDialog({});
+  $$('[data-pe]').forEach(b=>b.onclick=()=>promoDialog(list.find(p=>p.id===b.dataset.pe)));
+}
+function promoDialog(p){
+  const sorted=[...products].sort((a,b)=>a.name.localeCompare(b.name));
+  modal(`<h2>${p.id?t('edit'):t('newPromo')}</h2>
+  <label>${t('search')}<input id="pq" placeholder="${t('search')}"></label>
+  ${select('ppid',t('products'),p.productId||sorted[0]?.id,sorted.map(x=>[x.id,x.name]))}
+  ${select('ptype',t('promoType'),p.type||'bogo',[['bogo',t('promoBogo')],['percent',t('promoPercent')],['bundle',t('promoBundle')]])}
+  <div id="pf"></div>${field('pfrom',t('from'),p.from||today(),'type="date"')}${field('pto',t('to'),p.to||today(),'type="date"')}
+  <div class="row"><button class="primary grow" id="ok">${t('save')}</button>${p.id?`<button class="danger" id="rm">${t('del')}</button>`:''}<button data-close>${t('cancel')}</button></div>`);
+  const fields=()=>{const ty=$('#ptype').value;
+    $('#pf').innerHTML=ty==='bogo'?field('pbuy',t('promoBuy'),p.buy||1,'type="number" min="1"')+field('pfree',t('promoFree'),p.free||1,'type="number" min="1"')
+      :ty==='percent'?field('ppc','%',p.percent||10,'type="number" min="1" max="99"'):field('pn',t('promoN'),p.n||2,'type="number" min="2"')+field('pa',t('promoAmount'),p.amount?(p.amount/100).toFixed(2):'','inputmode="decimal"')};
+  $('#ptype').onchange=fields;fields();
+  $('#pq').oninput=()=>{const q=$('#pq').value.toLowerCase(),f=sorted.find(x=>x.name.toLowerCase().includes(q)||x.barcode.includes(q));if(f)$('#ppid').value=f.id};
+  $('#ok').onclick=async()=>{
+    const ty=$('#ptype').value,np={id:p.id||uid(),productId:$('#ppid').value,type:ty,from:$('#pfrom').value,to:$('#pto').value,on:true};
+    if(!np.productId||!np.from||!np.to||np.to<np.from)return toast(t('fill'));
+    if(ty==='bogo'){np.buy=Math.max(1,+$('#pbuy').value|0);np.free=Math.max(1,+$('#pfree').value|0)}
+    else if(ty==='percent'){np.percent=Math.min(99,Math.max(1,+$('#ppc').value|0))}
+    else{np.n=Math.max(2,+$('#pn').value|0);np.amount=agorot($('#pa').value);if(!(np.amount>0))return toast(t('fill'))}
+    S.promos=[...(S.promos||[]).filter(x=>x.id!==np.id),np];await saveSettings();await closeModal();render();syncNow();
+  };
+  if($('#rm'))$('#rm').onclick=async()=>{S.promos=(S.promos||[]).filter(x=>x.id!==p.id);await saveSettings();await closeModal();render();syncNow()};
 }
