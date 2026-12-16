@@ -4,7 +4,9 @@
 // → код принимается, когда он распознан 2 раза подряд, и не чаще раза в 3 секунды.
 // Декодер: встроенный BarcodeDetector телефона (если есть) + ZXing (работает везде, в том числе на iPhone).
 const Cam=(()=>{
-  const CONFIRM_NEED=2, CONFIRM_WINDOW=1800, REPEAT_BLOCK=3000, MAX_W=1280;
+  const CONFIRM_NEED=2, CONFIRM_WINDOW=2500, REPEAT_BLOCK=3000, MAX_W=1600;
+  // область поиска = рамка на экране (10%..90% по ширине, 18%..82% по высоте), берётся в полном разрешении
+  const ROI={x:.1,y:.18,w:.8,h:.64};
   let reader=null, native=null, ready=false;
   const Z=()=>globalThis.ZXing;
 
@@ -27,6 +29,11 @@ const Cam=(()=>{
     ready=true;
   }
 
+  function validEan(s){
+    if(!/^\d+$/.test(s)||![8,12,13].includes(s.length))return false;
+    let sum=0;for(let i=0;i<s.length-1;i++)sum+=(+s[s.length-2-i])*(i%2===0?3:1);
+    return (10-sum%10)%10===+s[s.length-1];
+  }
   // ---- обработка яркости (аналог CLAHE / резкость / инверсия из Python) ----
   function toLuma(rgba,n){const l=new Uint8ClampedArray(n);for(let i=0,j=0;i<n;i++,j+=4)l[i]=(rgba[j]*77+rgba[j+1]*150+rgba[j+2]*29)>>8;return l}
   function stretch(l){ // растяжение контраста по 1–99% гистограммы
@@ -84,7 +91,7 @@ const Cam=(()=>{
   async function start(video,{onCode,onStatus=()=>{}}){
     await init();
     const attempts=[
-      {video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false},
+      {video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}},audio:false},
       {video:{facingMode:'environment'},audio:false},
       {video:true,audio:false}
     ];
@@ -108,7 +115,7 @@ const Cam=(()=>{
       if(code===cand.code&&now-cand.t<CONFIRM_WINDOW)cand.n++;else cand={code,n:1,t:now};
       cand.t=now;
       if(code!==seen){seen=code;onStatus(`${code} (${cand.n}/${CONFIRM_NEED})`)}
-      if(cand.n>=CONFIRM_NEED&&!(code===lastCode&&now-lastTime<REPEAT_BLOCK)){
+      if((cand.n>=CONFIRM_NEED||validEan(code))&&!(code===lastCode&&now-lastTime<REPEAT_BLOCK)){
         lastCode=code;lastTime=now;cand={code:'',n:0,t:0};
         onCode(code);
       }
@@ -119,9 +126,10 @@ const Cam=(()=>{
       if(native){
         try{const r=await native.detect(video);if(r.length&&r[0].rawValue)return r[0].rawValue}catch{}
       }
-      const sc=Math.min(1,MAX_W/vw),w=Math.round(vw*sc),h=Math.round(vh*sc);
+      const sx=Math.round(vw*ROI.x),sy=Math.round(vh*ROI.y),sw=Math.round(vw*ROI.w),sh=Math.round(vh*ROI.h);
+      const sc=Math.min(1,MAX_W/sw),w=Math.round(sw*sc),h=Math.round(sh*sc);
       if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}
-      ctx.drawImage(video,0,0,w,h);
+      ctx.drawImage(video,sx,sy,sw,sh,0,0,w,h);
       const l=toLuma(ctx.getImageData(0,0,w,h).data,w*h);
       const frame=makeFrame(l,w,h,
         ()=>{ // зум по центру (70% кадра, увеличение ×1.5), как crop+resize в Python
@@ -154,9 +162,12 @@ const Cam=(()=>{
       engine:native?'native':'zxing',
       async stop(){stopped=true;try{stream.getTracks().forEach(t=>t.stop())}catch{};video.srcObject=null},
       async torch(on){await track.applyConstraints({advanced:[{torch:on}]})},
-      async zoom(z){await track.applyConstraints({advanced:[{zoom:z}]})}
+      async zoom(z){await track.applyConstraints({advanced:[{zoom:z}]})},
+      async focus(){ // тап по картинке: один раз навести резкость, затем снова непрерывный автофокус
+        try{await track.applyConstraints({advanced:[{focusMode:'single-shot'}]});setTimeout(()=>track.applyConstraints({advanced:[{focusMode:'continuous'}]}).catch(()=>{}),1500)}catch{}
+      }
     };
   }
-  return{start,init,decodeFrame,makeFrame,toLuma,VARIANTS};
+  return{start,init,decodeFrame,makeFrame,toLuma,validEan,VARIANTS};
 })();
 if(typeof module!=='undefined')module.exports=Cam;

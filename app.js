@@ -282,8 +282,9 @@ const camErr=e=>{
 // onCode: если задан, камера возвращает код туда (кнопка директора); иначе товар кладётся в корзину
 async function openCamera(onCode){
   if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia){toast(t('camHttps'),8000);return}
-  modal(`<div style="position:relative;background:#000;border-radius:12px;overflow:hidden"><video id="camv" playsinline muted autoplay style="width:100%;max-height:55vh;display:block;object-fit:cover"></video>
-    <div style="position:absolute;inset:22% 8%;border:2px solid #00e5a0;border-radius:10px;box-shadow:0 0 0 999px #0005;pointer-events:none"></div></div>
+  modal(`<div id="camw" style="position:relative;background:#000;border-radius:12px;overflow:hidden;min-height:200px"><video id="camv" playsinline muted autoplay style="width:100%;height:100%;display:block;object-fit:cover"></video>
+    <div style="position:absolute;inset:18% 10%;border:2px solid #00e5a0;border-radius:10px;box-shadow:0 0 0 999px #0005;pointer-events:none"></div></div>
+    <div style="font-size:12px;color:var(--dim);text-align:center">${t('camHint')}</div>
     <div id="camst" dir="ltr" style="font:12px ui-monospace,monospace;color:var(--dim);min-height:18px;text-align:center">…</div>
     <div class="row"><button id="torch" class="hide grow">💡</button><button id="zoom" class="hide grow">🔍 1×</button><button id="manual" class="grow">123</button><button data-close class="grow">${t('close')}</button></div>`);
   const st=m=>{const e=$('#camst');if(e)e.textContent=m};
@@ -300,11 +301,17 @@ async function openCamera(onCode){
   }catch(e){closeModal();toast(camErr(e),8000);return}
   if(!$('#camv')){ctl.stop();return} // окно успели закрыть
   camera={stop:()=>ctl.stop(),clear(){}};
+  const v=$('#camv'),wrap=$('#camw');
+  if(v.videoWidth&&v.videoHeight){ // окно по пропорциям картинки, чтобы рамка совпадала с зоной поиска
+    wrap.style.aspectRatio=`${v.videoWidth}/${v.videoHeight}`;wrap.style.width=`min(100%,${(62*v.videoWidth/v.videoHeight).toFixed(1)}vh)`;wrap.style.margin='0 auto';wrap.style.minHeight='0';
+  }
+  v.onclick=()=>ctl.focus();
   const c=ctl.caps||{};
   if(c.torch){let on=false;$('#torch').classList.remove('hide');$('#torch').onclick=async()=>{on=!on;try{await ctl.torch(on)}catch{}}}
   if(c.zoom&&c.zoom.max>1){
-    const steps=[1,2,3].filter(z=>z<=c.zoom.max);let i=0;
-    $('#zoom').classList.remove('hide');
+    const steps=[1,2,3].filter(z=>z<=c.zoom.max);let i=steps.includes(2)?1:0;
+    $('#zoom').classList.remove('hide');$('#zoom').textContent=`🔍 ${steps[i]}×`;
+    ctl.zoom(steps[i]).catch(()=>{}); // по умолчанию 2×: телефон не фокусируется ближе ~10 см, так можно держать дальше
     $('#zoom').onclick=async()=>{i=(i+1)%steps.length;try{await ctl.zoom(steps[i]);$('#zoom').textContent=`🔍 ${steps[i]}×`}catch{}};
   }
   $('#manual').onclick=async()=>{
