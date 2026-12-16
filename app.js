@@ -163,7 +163,7 @@ function totals(){
 function saleView(){
   $('main').innerHTML=`<div class="sale"><div>
     <div class="row"><form class="grow" id="sf"><input id="q" placeholder="${t('search')}" autocomplete="off"></form>
-    ${S.scanner!=='hw'?`<button class="primary" id="camBtn">📷 ${t('camera')}</button>`:''}${user.admin?`<button id="addScan" title="${t('scanAdd')}">➕📷</button>`:''}</div>
+    ${S.scanner!=='hw'?`<button class="primary" id="camBtn">📷 ${t('camera')}</button>`:''}${user.admin?`<button id="addScan" title="${t('scanAdd')}">🌐🔎</button>`:''}</div>
     <div class="chips" id="chips"></div><div class="grid" id="grid"></div></div>
     <div class="cart" id="cart"></div></div>`;
   $('#q').oninput=drawProducts;
@@ -174,7 +174,7 @@ function saleView(){
     $('#q').value='';drawProducts();
   };
   if($('#camBtn'))$('#camBtn').onclick=()=>openCamera();
-  if($('#addScan'))$('#addScan').onclick=()=>addByScan(()=>{drawProducts()});
+  if($('#addScan'))$('#addScan').onclick=()=>addByScan(true);
   drawProducts();drawCart();
 }
 function matching(){
@@ -265,8 +265,7 @@ function payDialog(method){
 function scanned(code){
   const p=products.find(p=>p.barcode===code);
   if(p){addToCart(p);beep();return}
-  toast(`${t('unknown')}: ${code}`);
-  if(user.admin)productDialog({barcode:/^\d+$/.test(code)?code:'',name:/^\d+$/.test(code)?'':code},()=>{const n=products.find(p=>p.barcode===code);if(n)addToCart(n);drawProducts()});
+  beep();toast(`${t('unknown')}: ${code}`); // поиск в интернете — отдельной кнопкой директора
 }
 let audio;
 function beep(){try{audio=audio||new AudioContext();const o=audio.createOscillator(),g=audio.createGain();g.gain.value=.08;o.frequency.value=1200;o.connect(g).connect(audio.destination);o.start();o.stop(audio.currentTime+.08)}catch{}}
@@ -279,62 +278,97 @@ const camErr=e=>{
   if(/NotFound|no camera|Devices/i.test(m))return t('camNone');
   return t('camFail')+': '+m.trim().slice(0,140);
 };
-// onCode: если задан, камера возвращает код туда (например, для добавления товара); иначе товар кладётся в корзину
+// Камера (система сканирования из Python-версии, см. cam.js).
+// onCode: если задан, камера возвращает код туда (кнопка директора); иначе товар кладётся в корзину
 async function openCamera(onCode){
   if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia){toast(t('camHttps'),8000);return}
-  modal(`<div id="cam"></div><div class="row"><button id="torch" class="hide grow">💡</button><button id="manual" class="grow">123</button><button data-close class="grow">${t('close')}</button></div>`);
-  let last='',when=0;
-  const F=Html5QrcodeSupportedFormats;
+  modal(`<div style="position:relative;background:#000;border-radius:12px;overflow:hidden"><video id="camv" playsinline muted autoplay style="width:100%;max-height:55vh;display:block;object-fit:cover"></video>
+    <div style="position:absolute;inset:22% 8%;border:2px solid #00e5a0;border-radius:10px;box-shadow:0 0 0 999px #0005;pointer-events:none"></div></div>
+    <div id="camst" dir="ltr" style="font:12px ui-monospace,monospace;color:var(--dim);min-height:18px;text-align:center">…</div>
+    <div class="row"><button id="torch" class="hide grow">💡</button><button id="zoom" class="hide grow">🔍 1×</button><button id="manual" class="grow">123</button><button data-close class="grow">${t('close')}</button></div>`);
+  const st=m=>{const e=$('#camst');if(e)e.textContent=m};
   const onScan=code=>{
-    if(code===last&&Date.now()-when<2500)return; // один товар не добавляется много раз
-    last=code;when=Date.now();
-    if(onCode){beep();closeModal().then(()=>onCode(code));return}
     const p=products.find(p=>p.barcode===code);
-    if(!p&&!user.admin){beep();toast(`${t('unknown')}: ${code}`);return} // кассир: камера остаётся открытой
+    if(onCode){beep();closeModal().then(()=>onCode(code));return}
     beep();
-    if(p&&!p.weighed){addToCart(p);toast(p.name)}else closeModal().then(()=>scanned(code));
+    if(!p){toast(`${t('unknown')}: ${code}`);return} // камера остаётся открытой
+    if(!p.weighed){addToCart(p);toast(p.name)}else closeModal().then(()=>scanned(code));
   };
-  const qrbox=(w,h)=>({width:Math.floor(w*.85),height:Math.floor(Math.min(h*.5,w*.4))});
-  // сначала HD с автофокусом, если телефон не тянет такие настройки, пробуем простые
-  const attempts=[
-    {fps:10,qrbox,videoConstraints:{facingMode:'environment',width:{ideal:1280},height:{ideal:720}}},
-    {fps:10,qrbox}
-  ];
-  let err=null;
-  for(const cfg of attempts){
-    try{
-      camera=new Html5Qrcode('cam',{formatsToSupport:[F.EAN_13,F.EAN_8,F.UPC_A,F.UPC_E,F.CODE_128,F.CODE_39,F.ITF],useBarCodeDetectorIfSupported:true,verbose:false});
-      await camera.start({facingMode:'environment'},cfg,onScan,()=>{});
-      err=null;break;
-    }catch(e){
-      err=e;try{camera.clear()}catch{}camera=null;
-      if(/NotAllowed|Permission|denied/i.test(String(e)))break; // повторять бессмысленно
-    }
+  let ctl;
+  try{
+    ctl=await Cam.start($('#camv'),{onCode:onScan,onStatus:st});
+  }catch(e){closeModal();toast(camErr(e),8000);return}
+  if(!$('#camv')){ctl.stop();return} // окно успели закрыть
+  camera={stop:()=>ctl.stop(),clear(){}};
+  const c=ctl.caps||{};
+  if(c.torch){let on=false;$('#torch').classList.remove('hide');$('#torch').onclick=async()=>{on=!on;try{await ctl.torch(on)}catch{}}}
+  if(c.zoom&&c.zoom.max>1){
+    const steps=[1,2,3].filter(z=>z<=c.zoom.max);let i=0;
+    $('#zoom').classList.remove('hide');
+    $('#zoom').onclick=async()=>{i=(i+1)%steps.length;try{await ctl.zoom(steps[i]);$('#zoom').textContent=`🔍 ${steps[i]}×`}catch{}};
   }
-  if(err){closeModal();toast(camErr(err),8000);return}
-  try{await camera.applyVideoConstraints({advanced:[{focusMode:'continuous'}]})}catch{}
-  try{if(camera.getRunningTrackCameraCapabilities().torchFeature().isSupported()){
-    let on=false;$('#torch').classList.remove('hide');$('#torch').onclick=()=>{on=!on;camera.getRunningTrackCameraCapabilities().torchFeature().apply(on)}}}catch{}
-  $('#manual')&&($('#manual').onclick=async()=>{
+  $('#manual').onclick=async()=>{
     await closeModal();
     modal(`<form id="mf">${field('mcode',t('barcode'),'','inputmode="numeric" autofocus')}<div class="row"><button class="primary grow">${t('confirm')}</button><button type="button" data-close>${t('cancel')}</button></div></form>`);
     $('#mf').onsubmit=e=>{e.preventDefault();const c=$('#mcode').value.trim();closeModal().then(()=>{if(!c)return;onCode?onCode(c):scanned(c)})};
-  });
+  };
 }
-// поиск названия товара по штрихкоду в открытых базах (Open Food Facts / Open Products Facts)
-async function lookupBarcode(code){
-  for(const host of ['world.openfoodfacts.org','world.openproductsfacts.org']){
-    const ctl=new AbortController(),tm=setTimeout(()=>ctl.abort(),7000);
-    try{
-      const r=await fetch(`https://${host}/api/v2/product/${encodeURIComponent(code)}.json?fields=product_name,product_name_${lang},generic_name,brands,quantity`,{signal:ctl.signal});
-      const d=await r.json(),p=d.product;
-      if(d.status!==1||!p)continue;
-      const base=(p['product_name_'+lang]||p.product_name||p.generic_name||'').trim(),brand=(p.brands||'').split(',')[0].trim();
-      const name=[base,brand&&!base.toLowerCase().includes(brand.toLowerCase())?brand:'',(p.quantity||'').trim()].filter(Boolean).join(' ');
-      if(name)return{name};
-    }catch{}finally{clearTimeout(tm)}
+
+// ---------- поиск товара в интернете (порт api_search_barcode из Python), только по кнопке директора ----------
+async function fetchJson(url,ms=9000){
+  const ctl=new AbortController(),tm=setTimeout(()=>ctl.abort(),ms);
+  try{const r=await fetch(url,{signal:ctl.signal});return r.ok?await r.json():null}catch{return null}finally{clearTimeout(tm)}
+}
+async function searchBarcode(code,onStatus=()=>{}){
+  const results=[],seen=new Set(),prices=[],q=encodeURIComponent(code);
+  const add=(p,fields,source)=>{
+    const brand=(p.brands||'').split(',')[0].trim(),quantity=(p.quantity||'').trim();
+    let price=parseFloat(p.price??p.price_amount);if(!(price>0))price=null;else prices.push(price);
+    for(const f of fields){const n=(p[f]||'').trim();if(n&&!seen.has(n)){seen.add(n);results.push({name:n,brand,quantity,source,price})}}
+  };
+  onStatus('Open Food Facts…');
+  const [w,il]=await Promise.all([
+    fetchJson(`https://world.openfoodfacts.org/api/v2/product/${q}?fields=product_name,product_name_he,product_name_en,product_name_ru,brands,quantity,price`),
+    fetchJson(`https://il.openfoodfacts.org/api/v2/product/${q}?fields=product_name,product_name_he,brands,quantity,price`)
+  ]);
+  if(w&&w.status===1)add(w.product||{},['product_name_he','product_name_ru','product_name_en','product_name'],'Open Food Facts');
+  if(il&&il.status===1)add(il.product||{},['product_name_he','product_name'],'IL Food Facts');
+  if(!results.length){
+    onStatus('UPC Item DB…');
+    const u=await fetchJson(`https://api.upcitemdb.com/prod/trial/lookup?upc=${q}`);
+    for(const it of (u?.items||[]).slice(0,3)){const n=(it.title||'').trim();if(n&&!seen.has(n)){seen.add(n);results.push({name:n,brand:(it.brand||'').trim(),quantity:'',source:'UPC DB',price:null})}}
   }
-  return null;
+  return{results,avg:prices.length?prices.reduce((a,b)=>a+b,0)/prices.length:null};
+}
+// короткий поиск: первое найденное название (кнопка 🔎 в карточке товара)
+async function lookupBarcode(code){
+  const {results}=await searchBarcode(code);
+  return results[0]?{name:results[0].name}:null;
+}
+// Кнопка директора: скан (или ввод) → поиск в интернете → выбор названия и цены → товар сохраняется
+async function internetAdd(code,toCart){
+  modal(`<h3>🌐 ${esc(code)}</h3><div id="ist" style="color:var(--dim)">${t('lookupBusy')}</div>`);
+  const {results,avg}=await searchBarcode(code,m=>{const e=$('#ist');if(e)e.textContent=m});
+  if(!$('#ist'))return; // окно закрыли
+  const existing=products.find(p=>p.barcode===code);
+  if(!results.length){await closeModal();toast(t('lookupNone'));productDialog(existing||{barcode:code},()=>render());return}
+  const first=results[0].price||avg;
+  modal(`<h2>🌐 ${t('inetFound')}</h2><div style="color:var(--dim)">${esc(code)} — ${t('inetPick')}</div>
+    ${avg!=null?`<div style="color:#b45309;font-weight:700">⭐ ${t('avgPrice')}: ${money(Math.round(avg*100))}</div>`:''}
+    <div style="max-height:34vh;overflow:auto;display:flex;flex-direction:column;gap:6px">${results.map((r,i)=>`<label style="flex-direction:row;align-items:flex-start;gap:8px;border:1px solid var(--line);border-radius:10px;padding:8px;color:var(--fg)"><input type="radio" name="ir" value="${i}" ${i?'':'checked'} style="width:auto;min-height:0;margin-top:3px"><span style="flex:1"><b>${esc(r.name)}</b><small style="display:block;color:var(--dim)">${esc([r.brand,r.quantity].filter(Boolean).join(' · '))}</small></span><small style="color:var(--a)">${esc(r.source)}</small></label>`).join('')}</div>
+    ${field('iprice',t('price'),first?first.toFixed(2):'','inputmode="decimal"')}
+    ${toCart?field('iqty',t('qty'),'1','inputmode="numeric"'):''}
+    <div class="row"><button class="primary grow" id="ok">${toCart?t('add'):t('save')}</button><button id="iman">${t('manual')}</button><button data-close>${t('cancel')}</button></div>`);
+  $('#iman').onclick=async()=>{await closeModal();productDialog(existing||{barcode:code},()=>render())};
+  $('#ok').onclick=async()=>{
+    const r=results[+(document.querySelector('input[name=ir]:checked')?.value||0)],price=agorot($('#iprice').value);
+    if(!(price>=0))return toast(t('fill'));
+    const qty=Math.max(1,parseInt($('#iqty')?.value)||1);
+    const p={...(existing||{}),id:existing?.id||uid(),name:r.name,price,barcode:code,category:existing?.category||'',stock:existing?existing.stock:null,weighed:!!existing?.weighed,exempt:!!existing?.exempt};
+    await write('products',p);products=await loadProducts();await closeModal();
+    if(toCart){const cur=products.find(x=>x.id===p.id);if(cur){addToCart(cur);if(qty>1){const l=cart.find(x=>x.id===cur.id&&x.price===cur.price);if(l&&canAdd(cur,qty-1)){l.qty+=qty-1}}drawCart();drawProducts()}}
+    else render();
+  };
 }
 // аппаратный сканер работает как клавиатура: быстро печатает цифры и жмёт Enter
 let buffer='',lastKey=0;
@@ -422,7 +456,6 @@ function productDialog(p,after){
     if(r){if(!$('#pn').value.trim()||confirm(r.name+' ?'))$('#pn').value=r.name;toast(`${t('lookupFound')}: ${r.name}`)}else toast(t('lookupNone'));
   };
   $('#pgoogle').onclick=()=>{const c=$('#pb').value.trim()||$('#pn').value.trim();if(c)window.open('https://www.google.com/search?q='+encodeURIComponent(c),'_blank','noopener')};
-  if(!p.id&&p.barcode&&!p.name)$('#plook').click(); // новый товар со сканера: имя ищется само
   $('#pscan').onclick=()=>{
     const draft={...p,name:$('#pn').value.trim(),price:agorot($('#pp').value)||p.price,category:$('#pc').value.trim(),weighed:$('#pw').checked,exempt:$('#pe').checked};
     openCamera(code=>productDialog({...draft,barcode:code},after));
@@ -456,7 +489,7 @@ async function importProducts(text){
   }
   products=await loadProducts();toast(`${t('imported')}: ${n}`);render();
 }
-function addByScan(after){openCamera(code=>productDialog(products.find(x=>x.barcode===code)||{barcode:code},after))}
+function addByScan(toCart){openCamera(code=>internetAdd(code,toCart))}
 function productsView(){
   $('main').innerHTML=`<div class="row" style="margin-bottom:10px"><button class="primary" id="new">+ ${t('newProduct')}</button><button id="scanAdd">📷 ${t('scanAdd')}</button><button id="imp">${t('importCsv')}</button><button id="exp">${t('exportCsv')}</button><input class="grow" id="pq" placeholder="${t('search')}"></div>
   <table><thead><tr><th>${t('name')}</th><th>${t('barcode')}</th><th>${t('price')}</th><th>${t('stock')}</th><th></th></tr></thead><tbody></tbody></table>`;
@@ -465,7 +498,7 @@ function productsView(){
     $$('[data-e]').forEach(b=>b.onclick=()=>productDialog(products.find(p=>p.id===b.dataset.e),render))};
   $('#pq').oninput=draw;draw();
   $('#new').onclick=()=>productDialog({},render);
-  $('#scanAdd').onclick=()=>addByScan(render);
+  $('#scanAdd').onclick=()=>addByScan(false);
   $('#imp').onclick=()=>pickFile('.csv,text/csv',importProducts);
   $('#exp').onclick=()=>download('products.csv',csv([['barcode','name','price','category','stock','weighed','vat_exempt'],...products.map(p=>[p.barcode,p.name,(p.price/100).toFixed(2),p.category,p.stock??'',p.weighed?1:0,p.exempt?1:0])]),'text/csv');
 }
