@@ -7,6 +7,12 @@ const Cam=(()=>{
   const CONFIRM_NEED=2, CONFIRM_WINDOW=2500, REPEAT_BLOCK=3000, MAX_W=1600;
   // область поиска = рамка на экране (10%..90% по ширине, 18%..82% по высоте), берётся в полном разрешении
   const ROI={x:.1,y:.18,w:.8,h:.64};
+  function visibleRoi(v){
+    const bw=v.clientWidth,bh=v.clientHeight,vw=v.videoWidth,vh=v.videoHeight;
+    if(!bw||!bh||!vw||!vh)return ROI;
+    const sc=Math.max(bw/vw,bh/vh),fw=Math.min(1,bw/sc/vw),fh=Math.min(1,bh/sc/vh),x=(1-fw)/2,y=(1-fh)/2;
+    return{x:x+fw*.06,y:y+fh*.1,w:fw*.88,h:fh*.8}; // рамка на экране: отступ 6% и 10%
+  }
   let reader=null, native=null, ready=false;
   const Z=()=>globalThis.ZXing;
 
@@ -88,7 +94,8 @@ const Cam=(()=>{
     return null;
   }
 
-  async function start(video,{onCode,onStatus=()=>{}}){
+  async function start(videoEl,{onCode,onStatus=()=>{}}){
+    let video=videoEl;
     await init();
     const attempts=[
       {video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}},audio:false},
@@ -126,7 +133,7 @@ const Cam=(()=>{
       if(native){
         try{const r=await native.detect(video);if(r.length&&r[0].rawValue)return r[0].rawValue}catch{}
       }
-      const sx=Math.round(vw*ROI.x),sy=Math.round(vh*ROI.y),sw=Math.round(vw*ROI.w),sh=Math.round(vh*ROI.h);
+      const R=visibleRoi(video),sx=Math.round(vw*R.x),sy=Math.round(vh*R.y),sw=Math.round(vw*R.w),sh=Math.round(vh*R.h);
       const sc=Math.min(1,MAX_W/sw),w=Math.round(sw*sc),h=Math.round(sh*sc);
       if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}
       ctx.drawImage(video,sx,sy,sw,sh,0,0,w,h);
@@ -153,12 +160,13 @@ const Cam=(()=>{
       while(!stopped){
         const t0=performance.now();
         try{const code=await detect();if(code&&!stopped)handle(code)}catch{}
-        await new Promise(ok=>setTimeout(ok,Math.max(25,90-(performance.now()-t0))));
+        await new Promise(ok=>setTimeout(ok,Math.max(8,45-(performance.now()-t0))));
       }
     })();
     onStatus(`${video.videoWidth}×${video.videoHeight} · ${native?'native':'zxing'}`);
     return{
       caps,
+      attach(v){video=v;v.setAttribute('playsinline','');v.muted=true;v.srcObject=stream;v.play().catch(()=>{})},
       engine:native?'native':'zxing',
       async stop(){stopped=true;try{stream.getTracks().forEach(t=>t.stop())}catch{};video.srcObject=null},
       async torch(on){await track.applyConstraints({advanced:[{torch:on}]})},

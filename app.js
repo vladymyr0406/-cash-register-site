@@ -129,6 +129,7 @@ function loginScreen(){
   };
 }
 function render(){
+  if(!S||!user||view!=='sale')stopInlineCam();
   if(!S)return setupScreen();
   if(!user)return loginScreen();
   const tabs=user.admin?['sale','history','products','promos','report','settings']:['sale','history'];
@@ -164,6 +165,10 @@ function saleView(){
   $('main').innerHTML=`<div class="sale"><div>
     <div class="row"><form class="grow" id="sf"><input id="q" placeholder="${t('search')}" autocomplete="off"></form>
     ${S.scanner!=='hw'?`<button class="primary" id="camBtn">📷 ${t('camera')}</button>`:''}${user.admin?`<button id="addScan" title="${t('scanAdd')}">🌐🔎</button>`:''}</div>
+    <div id="camPanel" class="hide" style="position:relative;background:#000;border-radius:12px;overflow:hidden;flex-shrink:0;height:clamp(130px,26vh,210px);transition:outline .1s"><video id="camv2" playsinline muted autoplay style="width:100%;height:100%;object-fit:cover;display:block"></video>
+      <div style="position:absolute;inset:10% 6%;border:2px solid #00e5a0;border-radius:10px;pointer-events:none"></div>
+      <div id="camst2" dir="ltr" style="position:absolute;bottom:4px;inset-inline:8px;font:11px ui-monospace,monospace;color:#fff;text-shadow:0 0 3px #000;pointer-events:none"></div>
+      <div style="position:absolute;top:6px;inset-inline-end:6px;display:flex;gap:6px"><button id="torch2" class="hide" style="min-height:36px;padding:4px 10px">💡</button><button id="zoom2" class="hide" style="min-height:36px;padding:4px 10px">🔍</button></div></div>
     <div class="chips" id="chips"></div><div class="grid" id="grid"></div></div>
     <div class="cart" id="cart"></div></div>`;
   $('#q').oninput=drawProducts;
@@ -173,7 +178,9 @@ function saleView(){
     if(products.some(p=>p.barcode===q)||!found.length)scanned(q);else if(found.length===1)addToCart(found[0]);else return;
     $('#q').value='';drawProducts();
   };
-  if($('#camBtn'))$('#camBtn').onclick=()=>openCamera();
+  if($('#camBtn'))$('#camBtn').onclick=()=>camCtl?stopInlineCam():startInlineCam();
+  if(camCtl){$('#camPanel').classList.remove('hide');camCtl.attach($('#camv2'));bindCamButtons()}
+  camBtnLabel();
   if($('#addScan'))$('#addScan').onclick=()=>addByScan(true);
   drawProducts();drawCart();
 }
@@ -270,6 +277,45 @@ function scanned(code){
 let audio;
 function beep(){try{audio=audio||new AudioContext();const o=audio.createOscillator(),g=audio.createGain();g.gain.value=.08;o.frequency.value=1200;o.connect(g).connect(audio.destination);o.start();o.stop(audio.currentTime+.08)}catch{}}
 // Камера: только штрихкоды товаров (EAN/UPC/Code128), встроенный распознаватель телефона, автофокус и вспышка
+// ---------- постоянная камера на экране продажи: поднёс товар → сразу в чеке ----------
+let camCtl=null,camBusy=false;
+function camBtnLabel(){const b=$('#camBtn');if(b)b.textContent=(camCtl?'■ ':'📷 ')+t('camera')}
+function flashCam(){const p=$('#camPanel');if(!p)return;p.style.outline='5px solid #00e5a0';setTimeout(()=>{p.style.outline=''},220)}
+function inlineScan(code){
+  if(!$('#modal').classList.contains('hide'))return; // идёт диалог (вес, оплата): не добавляем
+  const p=products.find(x=>x.barcode===code);
+  beep();flashCam();
+  if(!p){toast(`${t('unknown')}: ${code}`);return}
+  addToCart(p);
+  if(!p.weighed)toast(p.name,1500);
+}
+function bindCamButtons(){
+  const c=camCtl&&camCtl.caps||{};
+  if(c.torch){let on=false;$('#torch2').classList.remove('hide');$('#torch2').onclick=async()=>{on=!on;try{await camCtl.torch(on)}catch{}}}
+  if(c.zoom&&c.zoom.max>1){
+    const steps=[1,2,3].filter(z=>z<=c.zoom.max);let i=steps.includes(2)?1:0;
+    $('#zoom2').classList.remove('hide');$('#zoom2').textContent=`🔍 ${steps[i]}×`;
+    $('#zoom2').onclick=async()=>{i=(i+1)%steps.length;try{await camCtl.zoom(steps[i]);$('#zoom2').textContent=`🔍 ${steps[i]}×`}catch{}};
+  }
+  $('#camv2').onclick=()=>camCtl&&camCtl.focus();
+}
+async function startInlineCam(){
+  if(camCtl||camBusy)return;
+  if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia){toast(t('camHttps'),8000);return}
+  const panel=$('#camPanel');if(!panel)return;
+  camBusy=true;panel.classList.remove('hide');
+  try{
+    camCtl=await Cam.start($('#camv2'),{onCode:inlineScan,onStatus:m=>{const e=$('#camst2');if(e)e.textContent=m}});
+  }catch(e){camCtl=null;panel.classList.add('hide');toast(camErr(e),8000);camBusy=false;camBtnLabel();return}
+  camBusy=false;
+  bindCamButtons();
+  const c=camCtl.caps||{};if(c.zoom&&c.zoom.max>=2)camCtl.zoom(2).catch(()=>{});
+  camBtnLabel();
+}
+function stopInlineCam(){
+  if(camCtl){try{camCtl.stop()}catch{}camCtl=null}
+  const p=$('#camPanel');if(p)p.classList.add('hide');camBtnLabel();
+}
 const camErr=e=>{
   const m=String(e&&e.name||'')+' '+String(e&&e.message||e);
   if(!window.isSecureContext||!navigator.mediaDevices)return t('camHttps');
@@ -281,9 +327,10 @@ const camErr=e=>{
 // Камера (система сканирования из Python-версии, см. cam.js).
 // onCode: если задан, камера возвращает код туда (кнопка директора); иначе товар кладётся в корзину
 async function openCamera(onCode){
+  stopInlineCam();
   if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia){toast(t('camHttps'),8000);return}
   modal(`<div id="camw" style="position:relative;background:#000;border-radius:12px;overflow:hidden;min-height:200px"><video id="camv" playsinline muted autoplay style="width:100%;height:100%;display:block;object-fit:cover"></video>
-    <div style="position:absolute;inset:18% 10%;border:2px solid #00e5a0;border-radius:10px;box-shadow:0 0 0 999px #0005;pointer-events:none"></div></div>
+    <div style="position:absolute;inset:10% 6%;border:2px solid #00e5a0;border-radius:10px;box-shadow:0 0 0 999px #0005;pointer-events:none"></div></div>
     <div style="font-size:12px;color:var(--dim);text-align:center">${t('camHint')}</div>
     <div id="camst" dir="ltr" style="font:12px ui-monospace,monospace;color:var(--dim);min-height:18px;text-align:center">…</div>
     <div class="row"><button id="torch" class="hide grow">💡</button><button id="zoom" class="hide grow">🔍 1×</button><button id="manual" class="grow">123</button><button data-close class="grow">${t('close')}</button></div>`);
